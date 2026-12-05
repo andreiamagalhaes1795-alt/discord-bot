@@ -1,5 +1,6 @@
 import datetime as dt
 import os
+import re
 from zoneinfo import ZoneInfo
 
 import discord
@@ -14,6 +15,7 @@ DIAS_SEMANA = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", 
 MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
          "agosto", "setembro", "outubro", "novembro", "dezembro"]
 REACOES = ["❌", "✅", "🙋"]
+HORAS_PADRAO = "16:00,17:00,18:00,19:00,20:00,21:00,22:00,23:00,00:00"
 COR = discord.Color.blurple()
 
 
@@ -37,18 +39,33 @@ def fmt_data(iso: str) -> str:
     return dt.date.fromisoformat(iso).strftime("%d/%m/%Y")
 
 
-def parse_hora(txt: str) -> int:
-    """Aceita '16', '16h', '16:00' (só horas cheias). Devolve a hora 0-23."""
+def parse_hora(txt: str) -> str:
+    """Aceita '16', '16h', '16:30', '16h30'. Devolve 'HH:MM'."""
     t = txt.strip().lower().replace("h", ":")
     partes = [p for p in t.split(":") if p != ""]
     try:
         h = int(partes[0])
         m = int(partes[1]) if len(partes) > 1 else 0
     except (ValueError, IndexError):
-        raise ValueError(f"Hora inválida: **{txt}**. Use por exemplo **16:00**.")
-    if not (0 <= h <= 23) or m != 0:
-        raise ValueError(f"Hora inválida: **{txt}**. Use horas cheias entre 00:00 e 23:00.")
-    return h
+        raise ValueError(f"Hora inválida: **{txt.strip()}**. Use por exemplo **16:00**.")
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"Hora inválida: **{txt.strip()}**. Use entre 00:00 e 23:59.")
+    return f"{h:02d}:{m:02d}"
+
+
+def parse_horas(txt: str) -> list[str]:
+    """'15:00,16:00,17:00' -> ['15:00','16:00','17:00'] (sem repetidas, na ordem digitada)."""
+    brutas = [p for p in re.split(r"[,;\s]+", txt.strip()) if p]
+    if not brutas:
+        raise ValueError("Informe pelo menos uma hora, ex: **15:00,16:00,17:00**.")
+    horas: list[str] = []
+    for b in brutas:
+        h = parse_hora(b)
+        if h not in horas:
+            horas.append(h)
+    if len(horas) > 24:
+        raise ValueError("No máximo 24 horários por votação.")
+    return horas
 
 
 def ts(criado_em: str) -> int:
@@ -198,8 +215,7 @@ class Guilda(commands.Cog):
     )
     @app_commands.describe(
         data="Data da votação (DD/MM/AAAA). Padrão: hoje",
-        inicio="Primeira hora (ex: 16:00). Padrão: 16:00",
-        fim="Última hora (ex: 00:00). Padrão: 00:00",
+        hora="Horas separadas por vírgula, ex: 15:00,16:00,17:00 (padrão: 16:00 até 00:00)",
         canal="Canal onde publicar (padrão: o canal atual)",
         mencionar="Cargo a mencionar (opcional)",
     )
@@ -209,22 +225,16 @@ class Guilda(commands.Cog):
         self,
         interaction: discord.Interaction,
         data: str | None = None,
-        inicio: str = "16:00",
-        fim: str = "00:00",
+        hora: str = HORAS_PADRAO,
         canal: discord.TextChannel | None = None,
         mencionar: discord.Role | None = None,
     ):
         try:
             dia = parse_data(data) if data else dt.datetime.now(TZ).date()
-            h, h_fim = parse_hora(inicio), parse_hora(fim)
+            horas = parse_horas(hora)
         except ValueError as e:
             await interaction.response.send_message(str(e), ephemeral=True)
             return
-
-        horas = [h]
-        while h != h_fim and len(horas) < 24:
-            h = (h + 1) % 24
-            horas.append(h)
 
         canal = canal or interaction.channel
         await interaction.response.defer(ephemeral=True)
@@ -245,8 +255,8 @@ class Guilda(commands.Cog):
                 embed=embed,
                 allowed_mentions=discord.AllowedMentions(roles=[mencionar]) if mencionar else discord.AllowedMentions.none(),
             )
-            for hora in horas:
-                msg = await canal.send(f"🕒 **{hora:02d}:00**")
+            for h in horas:
+                msg = await canal.send(f"🕒 **{h}**")
                 for emoji in REACOES:
                     await msg.add_reaction(emoji)
         except discord.Forbidden:
