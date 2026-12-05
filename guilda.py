@@ -1,4 +1,5 @@
 import datetime as dt
+import os
 from zoneinfo import ZoneInfo
 
 import discord
@@ -7,8 +8,12 @@ from discord.ext import commands
 
 import db
 
-TZ = ZoneInfo("America/Sao_Paulo")
-DIAS = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
+TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Lisbon"))
+TZ_LABEL = os.environ.get("TZ_LABEL", "Horário de Portugal continental")
+DIAS_SEMANA = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro"]
+REACOES = ["❌", "✅", "🙋"]
 COR = discord.Color.blurple()
 
 
@@ -30,6 +35,20 @@ def parse_data(txt: str) -> dt.date:
 
 def fmt_data(iso: str) -> str:
     return dt.date.fromisoformat(iso).strftime("%d/%m/%Y")
+
+
+def parse_hora(txt: str) -> int:
+    """Aceita '16', '16h', '16:00' (só horas cheias). Devolve a hora 0-23."""
+    t = txt.strip().lower().replace("h", ":")
+    partes = [p for p in t.split(":") if p != ""]
+    try:
+        h = int(partes[0])
+        m = int(partes[1]) if len(partes) > 1 else 0
+    except (ValueError, IndexError):
+        raise ValueError(f"Hora inválida: **{txt}**. Use por exemplo **16:00**.")
+    if not (0 <= h <= 23) or m != 0:
+        raise ValueError(f"Hora inválida: **{txt}**. Use horas cheias entre 00:00 e 23:00.")
+    return h
 
 
 def ts(criado_em: str) -> int:
@@ -173,62 +192,73 @@ class Guilda(commands.Cog):
         await remover(interaction, "spots", id)
 
     # ===== /horarios =====
-    horarios = app_commands.Group(
-        name="horarios", description="Horários de eventos e atividades", guild_only=True
+    @app_commands.command(
+        name="horarios",
+        description="Cria a votação de disponibilidade com um horário por mensagem",
     )
-
-    @horarios.command(name="adicionar", description="Adiciona um horário (staff)")
-    @app_commands.describe(evento="Nome do evento", dia="Dia da semana", hora="Hora no formato HH:MM")
-    @app_commands.choices(dia=[app_commands.Choice(name=n, value=i) for i, n in enumerate(DIAS)])
+    @app_commands.describe(
+        data="Data da votação (DD/MM/AAAA). Padrão: hoje",
+        inicio="Primeira hora (ex: 16:00). Padrão: 16:00",
+        fim="Última hora (ex: 00:00). Padrão: 00:00",
+        canal="Canal onde publicar (padrão: o canal atual)",
+        mencionar="Cargo a mencionar (opcional)",
+    )
+    @app_commands.guild_only()
     @app_commands.checks.has_permissions(manage_guild=True)
-    async def horarios_adicionar(
+    async def horarios(
         self,
         interaction: discord.Interaction,
-        evento: app_commands.Range[str, 1, 80],
-        dia: app_commands.Choice[int],
-        hora: str,
+        data: str | None = None,
+        inicio: str = "16:00",
+        fim: str = "00:00",
+        canal: discord.TextChannel | None = None,
+        mencionar: discord.Role | None = None,
     ):
         try:
-            h = dt.datetime.strptime(hora.strip(), "%H:%M")
-        except ValueError:
-            await interaction.response.send_message("Hora inválida. Use **HH:MM** (ex: 20:30).", ephemeral=True)
+            dia = parse_data(data) if data else dt.datetime.now(TZ).date()
+            h, h_fim = parse_hora(inicio), parse_hora(fim)
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
             return
-        with db.connect() as c:
-            cur = c.execute(
-                "INSERT INTO horarios (guild_id, user_id, evento, dia, hora) VALUES (?,?,?,?,?)",
-                (interaction.guild_id, interaction.user.id, evento.strip(), dia.value, f"{h:%H:%M}"),
-            )
-            rid = cur.lastrowid
-        await interaction.response.send_message(
-            f"🕒 **#{rid}** — {evento.strip()} toda **{dia.name}** às **{h:%H:%M}** (horário de Brasília)."
+
+        horas = [h]
+        while h != h_fim and len(horas) < 24:
+            h = (h + 1) % 24
+            horas.append(h)
+
+        canal = canal or interaction.channel
+        await interaction.response.defer(ephemeral=True)
+
+        embed = discord.Embed(
+            title="📅 Disponibilidade",
+            description=(
+                f"🗓️ **{DIAS_SEMANA[dia.weekday()]}, {dia.day} de {MESES[dia.month - 1]} de {dia.year}**\n\n"
+                "**Marca a tua disponibilidade em cada horário:**\n"
+                "❌ Indisponível　✅ Disponível　🙋 Talvez"
+            ),
+            color=discord.Color.gold(),
         )
-
-    @horarios.command(name="listar", description="Mostra a agenda semanal")
-    async def horarios_listar(self, interaction: discord.Interaction):
-        with db.connect() as c:
-            rows = c.execute(
-                "SELECT * FROM horarios WHERE guild_id=? ORDER BY dia, hora", (interaction.guild_id,)
-            ).fetchall()
-        if not rows:
-            await interaction.response.send_message("Nenhum horário cadastrado.", ephemeral=True)
+        embed.set_footer(text=f"Podes reagir a mais do que um horário · {TZ_LABEL}")
+        try:
+            await canal.send(
+                content=mencionar.mention if mencionar else None,
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(roles=[mencionar]) if mencionar else discord.AllowedMentions.none(),
+            )
+            for hora in horas:
+                msg = await canal.send(f"🕒 **{hora:02d}:00**")
+                for emoji in REACOES:
+                    await msg.add_reaction(emoji)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                f"Não tenho permissão em {canal.mention}. Dê ao bot: **Ver Canal, Enviar Mensagens, "
+                "Inserir Links (Embed Links), Adicionar Reações e Ler Histórico de Mensagens**.",
+                ephemeral=True,
+            )
             return
-        embed = discord.Embed(title="🗓️ Agenda semanal", color=COR)
-        for i, nome in enumerate(DIAS):
-            doia = [r for r in rows if r["dia"] == i]
-            if doia:
-                embed.add_field(
-                    name=nome,
-                    value="\n".join(f"`{r['hora']}` {r['evento']} (#{r['id']})" for r in doia),
-                    inline=False,
-                )
-        embed.set_footer(text="Horário de Brasília")
-        await interaction.response.send_message(embed=embed)
-
-    @horarios.command(name="remover", description="Remove um horário (staff)")
-    @app_commands.describe(id="Número do horário (veja em /horarios listar)")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def horarios_remover(self, interaction: discord.Interaction, id: int):
-        await remover(interaction, "horarios", id, so_staff=True)
+        await interaction.followup.send(
+            f"✅ Votação criada em {canal.mention} com {len(horas)} horários.", ephemeral=True
+        )
 
     # ===== /ausencias =====
     ausencias = app_commands.Group(
